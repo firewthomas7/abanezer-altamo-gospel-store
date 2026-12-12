@@ -1,8 +1,31 @@
 """Business/data access layer. SQL is parameterized; writes are serialized."""
-import math
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from config import ADMIN_ID
-from bot.database.db import connection
+from bot.database.db import connection, DATABASE_BACKEND
+
+def _database_price(value):
+    """Validate and normalize a price for the active database."""
+    try:
+        price = Decimal(str(value))
+        if not price.is_finite() or price < 0:
+            return None
+
+        price = price.quantize(
+            Decimal("0.01"),
+            rounding=ROUND_HALF_UP,
+        )
+
+        if price > Decimal("9999999999.99"):
+            return None
+
+        if DATABASE_BACKEND == "postgresql":
+            return price
+
+        return float(price)
+
+    except (InvalidOperation, TypeError, ValueError):
+        return None
 
 
 def _one(sql, args=()):
@@ -67,34 +90,46 @@ def owns_album(tg_id, album_id):
 
 def create_order(tg_id, album_id):
     with connection(write=True) as con:
+        user_sql = "SELECT id FROM users WHERE telegram_id=?"
+        if DATABASE_BACKEND == "postgresql":
+            user_sql += " FOR UPDATE"
+
         user = con.execute(
-            "SELECT id FROM users WHERE telegram_id=?", (int(tg_id),)
+            user_sql, (int(tg_id),)
         ).fetchone()
+
         album = con.execute(
             """SELECT price FROM albums
             WHERE id=? AND is_active=1 AND is_deleted=0""",
             (int(album_id),),
         ).fetchone()
+
         if not user or not album:
             return None
+
         if con.execute(
             "SELECT 1 FROM purchases WHERE user_id=? AND album_id=?",
             (user["id"], int(album_id)),
         ).fetchone():
             return None
+
         existing = con.execute(
             """SELECT id FROM orders
             WHERE user_id=? AND album_id=? AND status='pending'
             ORDER BY id DESC LIMIT 1""",
             (user["id"], int(album_id)),
         ).fetchone()
+
         if existing:
             return existing["id"]
+
         cur = con.execute(
-            "INSERT INTO orders(user_id,album_id,amount) VALUES(?,?,?)",
+            """INSERT INTO orders(user_id,album_id,amount)
+            VALUES(?,?,?) RETURNING id""",
             (user["id"], int(album_id), album["price"]),
         )
-        return cur.lastrowid
+
+        return cur.fetchone()["id"]
 
 
 def get_order_for_user(order_id, tg_id):
@@ -109,17 +144,48 @@ def get_order_for_user(order_id, tg_id):
 
 def select_order_payment_method(order_id, method_id, tg_id):
     with connection(write=True) as con:
+        # Lock the order so payment submission and method selection
+        # cannot modify the same order concurrently.
+        order_sql = """
+            SELECT id FROM orders
+            WHERE id=? AND status='pending'
+            AND user_id=(SELECT id FROM users WHERE telegram_id=?)
+        """
+
+        if DATABASE_BACKEND == "postgresql":
+            order_sql += " FOR UPDATE"
+
+        order = con.execute(
+            order_sql,
+            (int(order_id), int(tg_id)),
+        ).fetchone()
+
+        if not order:
+            return False
+
+        # A payment screenshot already submitted means the method
+        # must no longer be changed.
+        pending_payment = con.execute(
+            """SELECT 1 FROM payments
+            WHERE order_id=? AND status='pending'""",
+            (int(order_id),),
+        ).fetchone()
+
+        if pending_payment:
+            return False
+
         method = con.execute(
             "SELECT 1 FROM payment_methods WHERE id=? AND is_active=1",
             (int(method_id),),
         ).fetchone()
+
         if not method:
             return False
+
         return con.execute(
             """UPDATE orders SET selected_payment_method_id=?
-            WHERE id=? AND status='pending'
-            AND user_id=(SELECT id FROM users WHERE telegram_id=?)""",
-            (int(method_id), int(order_id), int(tg_id)),
+            WHERE id=? AND status='pending'""",
+            (int(method_id), int(order_id)),
         ).rowcount == 1
 
 
@@ -150,32 +216,43 @@ def save_payment(order_id, method_id, file_id, tg_id=None):
     with connection(write=True) as con:
         sql = "SELECT * FROM orders WHERE id=? AND status='pending'"
         args = (int(order_id),)
+
         if tg_id is not None:
             sql += " AND user_id=(SELECT id FROM users WHERE telegram_id=?)"
             args += (int(tg_id),)
+
+        if DATABASE_BACKEND == "postgresql":
+            sql += " FOR UPDATE"
+
         order = con.execute(sql, args).fetchone()
+
         method = con.execute(
             "SELECT id FROM payment_methods WHERE id=? AND is_active=1",
             (int(method_id),),
         ).fetchone()
+
         if not order or not method or not file_id:
             return False
+
         if (
             order["selected_payment_method_id"] is not None
             and int(order["selected_payment_method_id"]) != int(method_id)
         ):
             return False
+
         if con.execute(
             "SELECT 1 FROM payments WHERE order_id=? AND status='pending'",
             (int(order_id),),
         ).fetchone():
             return False
+
         con.execute(
             """INSERT INTO payments
             (order_id,payment_method_id,screenshot_file_id)
             VALUES(?,?,?)""",
             (int(order_id), int(method_id), str(file_id)),
         )
+
         return True
 
 
@@ -209,16 +286,22 @@ def review_payment(payment_id, admin_tg_id, approve):
             "SELECT id FROM users WHERE telegram_id=?",
             (int(admin_tg_id),),
         ).fetchone()
+
         if not admin:
             return None
 
-        p = con.execute(
-            """SELECT p.id,p.status,o.user_id,o.album_id,
+        sql = """
+            SELECT p.id,p.status,o.user_id,o.album_id,
             o.id order_id,o.status order_status
-            FROM payments p JOIN orders o ON o.id=p.order_id
-            WHERE p.id=?""",
-            (payment_id,),
-        ).fetchone()
+            FROM payments p
+            JOIN orders o ON o.id=p.order_id
+            WHERE p.id=?
+        """
+
+        if DATABASE_BACKEND == "postgresql":
+            sql += " FOR UPDATE OF p, o"
+
+        p = con.execute(sql, (payment_id,)).fetchone()
 
         if (
             not p
@@ -228,12 +311,14 @@ def review_payment(payment_id, admin_tg_id, approve):
             return None
 
         status = "approved" if approve else "rejected"
+
         changed = con.execute(
             """UPDATE payments
             SET status=?,reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP
             WHERE id=? AND status='pending'""",
             (status, admin["id"], payment_id),
         ).rowcount
+
         if changed != 1:
             return None
 
@@ -242,13 +327,15 @@ def review_payment(payment_id, admin_tg_id, approve):
             WHERE id=? AND status='pending'""",
             (status, p["order_id"]),
         ).rowcount
+
         if order_changed != 1:
             raise RuntimeError("Order status changed during payment review")
 
         if approve:
             con.execute(
-                """INSERT OR IGNORE INTO purchases
-                (user_id,album_id,order_id) VALUES(?,?,?)""",
+                """INSERT INTO purchases
+                (user_id,album_id,order_id) VALUES(?,?,?)
+                ON CONFLICT DO NOTHING""",
                 (p["user_id"], p["album_id"], p["order_id"]),
             )
 
@@ -311,19 +398,22 @@ def get_track(track_id):
 
 
 def add_album(title, artist, price, desc_en="", desc_am=""):
-    price = float(price)
-    if not math.isfinite(price) or price < 0:
+    price = _database_price(price)
+
+    if price is None:
         raise ValueError("Album price must be a valid non-negative number")
+
     if not title.strip() or not artist.strip():
         raise ValueError("Album title and artist are required")
+
     with connection(write=True) as con:
         cur = con.execute(
             """INSERT INTO albums
             (title,artist,price,description_en,description_am)
-            VALUES(?,?,?,?,?)""",
+            VALUES(?,?,?,?,?) RETURNING id""",
             (title.strip(), artist.strip(), price, desc_en, desc_am),
         )
-        return cur.lastrowid
+        return cur.fetchone()["id"]
 
 
 def update_album(album_id, **fields):
@@ -331,24 +421,29 @@ def update_album(album_id, **fields):
         "title", "artist", "price", "description_en",
         "description_am", "cover_file_id",
     }
+
     fields = {k: v for k, v in fields.items() if k in allowed}
+
     if not fields:
         return False
+
     if "price" in fields:
-        try:
-            price = float(fields["price"])
-        except (TypeError, ValueError):
+        price = _database_price(fields["price"])
+
+        if price is None:
             return False
-        if not math.isfinite(price) or price < 0:
-            return False
+
         fields["price"] = price
+
     for key in ("title", "artist"):
         if key in fields:
             fields[key] = str(fields[key]).strip()
+
             if not fields[key]:
                 return False
 
     sql = ", ".join(f"{k}=?" for k in fields)
+
     with connection(write=True) as con:
         return con.execute(
             f"""UPDATE albums SET {sql}
@@ -400,9 +495,9 @@ def add_volume(album_id, title):
         ).fetchone()["n"]
         return con.execute(
             """INSERT INTO volumes(album_id,volume_number,title)
-            VALUES(?,?,?)""",
+            VALUES(?,?,?) RETURNING id""",
             (int(album_id), n, title),
-        ).lastrowid
+        ).fetchone()["id"]
 
 
 def rename_volume(volume_id, new_title):
@@ -467,9 +562,9 @@ def add_track(volume_id, title, file_id):
         return con.execute(
             """INSERT INTO tracks
             (volume_id,track_number,title,telegram_file_id)
-            VALUES(?,?,?,?)""",
+            VALUES(?,?,?,?) RETURNING id""",
             (int(volume_id), n, title, str(file_id)),
-        ).lastrowid
+        ).fetchone()["id"]
 
 
 def rename_track(track_id, new_title):
@@ -592,9 +687,9 @@ def add_payment_method(
         return con.execute(
             """INSERT INTO payment_methods
             (name,account_name,account_number,instructions_en,instructions_am)
-            VALUES(?,?,?,?,?)""",
+            VALUES(?,?,?,?,?) RETURNING id""",
             (*values, instructions_en, instructions_am),
-        ).lastrowid
+        ).fetchone()["id"]
 
 
 def update_payment_method(method_id, **fields):

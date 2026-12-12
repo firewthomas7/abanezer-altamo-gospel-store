@@ -206,6 +206,51 @@ class StoreWorkflowTests(unittest.TestCase):
             store.save_payment(order, method, "valid-receipt", 105)
         )
         self.assertIsNone(store.pending_screenshot_order(105))
+    def test_cannot_change_payment_method_after_submitting_screenshot(self):
+        store.register_user(
+            SimpleNamespace(id=107, username=None, first_name="Customer")
+        )
+
+        album = store.add_album("Payment Test", "Singer", 10)
+        store.set_album_active(album, True)
+        order = store.create_order(107, album)
+
+        first_method = store.add_payment_method(
+            "CBE", "Holder One", "111", "Send", "ይላኩ"
+        )
+        second_method = store.add_payment_method(
+            "Telebirr", "Holder Two", "222", "Send", "ይላኩ"
+        )
+
+        # The customer can select the first method.
+        self.assertTrue(
+            store.select_order_payment_method(order, first_method, 107)
+        )
+
+        # The customer submits a payment screenshot.
+        self.assertTrue(
+            store.save_payment(
+                order, first_method, "payment-receipt", 107
+            )
+        )
+
+        # The customer must not change the method afterward.
+        self.assertFalse(
+            store.select_order_payment_method(order, second_method, 107)
+        )
+
+                # Verify the submitted payment still uses the original method.
+        with db.connection() as con:
+            payment = con.execute(
+                """SELECT payment_method_id, screenshot_file_id, status
+                FROM payments WHERE order_id=?""",
+                (order,),
+            ).fetchone()
+
+        self.assertIsNotNone(payment)
+        self.assertEqual(payment["payment_method_id"], first_method)
+        self.assertEqual(payment["screenshot_file_id"], "payment-receipt")
+        self.assertEqual(payment["status"], "pending")
 
     def test_database_pragmas(self):
         with db.connection() as con:

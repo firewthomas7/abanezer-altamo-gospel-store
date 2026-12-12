@@ -1,6 +1,5 @@
 
 import logging
-import math
 
 from telegram import (
     InlineKeyboardButton,
@@ -943,13 +942,13 @@ async def admin_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(labels[next_step])
             return
 
-        try:
-            price = float(action["data"]["price"])
-            if not math.isfinite(price) or price < 0:
-                raise ValueError
-        except (TypeError, ValueError):
+        price = store._database_price(action["data"]["price"])
+
+        if price is None:
             action["step"] = "price"
-            await update.message.reply_text("Invalid price. Send a number such as 100 or 125.50.")
+            await update.message.reply_text(
+                "Invalid price. Send a non-negative amount, for example 100 or 125.50."
+            )
             return
 
         album_id = store.add_album(
@@ -972,12 +971,12 @@ async def admin_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("Please send a value.")
             return
         if field == "price":
-            try:
-                value = float(value)
-                if not math.isfinite(value) or value < 0:
-                    raise ValueError
-            except ValueError:
-                await update.message.reply_text("Invalid price. Send a valid non-negative number.")
+            value = store._database_price(value)
+
+            if value is None:
+                await update.message.reply_text(
+                    "Invalid price. Send a non-negative amount, for example 100 or 125.50."
+                )
                 return
         elif field in ("description_en", "description_am") and value == "-":
             value = ""

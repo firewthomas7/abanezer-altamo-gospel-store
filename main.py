@@ -3,7 +3,7 @@ from telegram import Update
 from telegram.ext import Application
 
 from config import BOT_TOKEN, MAX_CONCURRENT_UPDATES, LOG_LEVEL
-from bot.database.db import initialize_database
+from bot.database.db import initialize_database, DATABASE_BACKEND
 from bot.handlers.customer import get_customer_handlers
 from bot.handlers.admin import get_admin_handlers
 
@@ -17,7 +17,10 @@ logger = logging.getLogger("music_store")
 
 async def post_init(application: Application):
     initialize_database()
-    logger.info("SQLite initialized; starting one polling instance.")
+    logger.info(
+        "%s database initialized; starting one polling instance.",
+        DATABASE_BACKEND.upper(),
+    )
 
 
 async def on_error(update, context):
