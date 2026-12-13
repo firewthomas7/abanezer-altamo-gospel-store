@@ -27,8 +27,7 @@ TRACKS_PER_PAGE = 10
 CUSTOMER_KEYBOARD = ReplyKeyboardMarkup(
     [
         ["🎧 My Music / መዝሙሮቼ", "🧾 My Orders / ትዕዛዞቼ"],
-        ["💳 Payment / ክፍያ", "📀 Browse Albums / አልበሞች"],
-        ["ⓘ Help / እገዛ"],
+        ["💳 Payment / ክፍያ", "ⓘ Help / እገዛ"],
     ],
     resize_keyboard=True,
     is_persistent=True,
@@ -193,9 +192,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     welcome = (
-        "Welcome to Abanezer Altamo Gospel Music Store! 🎧\n"
-        "እንኳን ወደ የዘማሪ አቤኔዘር አልጣሞ የመዝሙር መደብር በደህና መጡ!\n\n"
-        "Choose an album below. / ከታች ያለውን አልበም ይምረጡ።"
+        "Welcome to Abanezer Altamo Gospel Store! 🎧\n"
+        "እንኳን ወደ የዘማሪ አቤኔዘር አልጣሞ "
+        "የመዝሙር መደብር በደህና መጡ!"
     )
 
     await update.message.reply_text(
@@ -204,18 +203,56 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     albums = store.public_albums()
+    displayed = 0
 
-    if albums:
-        await update.message.reply_text(
-            "Available albums / ያሉ አልበሞች:",
-            reply_markup=catalog_keyboard(albums),
+    for item in albums:
+        album = store.get_album(item["id"])
+
+        if not album or not album["is_active"]:
+            continue
+
+        caption = (
+            f"💿 {album['title']}\n"
+            f"Artist: {album['artist']}\n"
+            f"Price: {album['price']:.2f} ETB"
         )
-    else:
+
+        if store.owns_album(user.id, album["id"]):
+            buttons = [[
+                InlineKeyboardButton(
+                    "🎧 My Music / መዝሙሮቼ",
+                    callback_data="shop:my",
+                )
+            ]]
+        else:
+            buttons = [[
+                InlineKeyboardButton(
+                    "🛒 Buy Now / አሁን ይግዙ",
+                    callback_data=f"shop:buy:{album['id']}",
+                )
+            ]]
+
+        markup = InlineKeyboardMarkup(buttons)
+
+        if album["cover_file_id"]:
+            await update.message.reply_photo(
+                photo=album["cover_file_id"],
+                caption=caption,
+                reply_markup=markup,
+            )
+        else:
+            await update.message.reply_text(
+                caption,
+                reply_markup=markup,
+            )
+
+        displayed += 1
+
+    if displayed == 0:
         await update.message.reply_text(
             "No albums are available yet. Please check again later.\n"
             "አሁን ምንም አልበም የለም። ቆይተው ይመለሱ።"
         )
-
 
 async def shop_callback(
     update: Update,
@@ -663,16 +700,19 @@ async def customer_menu(
 
         await message.reply_text("\n".join(lines))
 
-    # PAYMENT HELP
+        # PAYMENT HELP
     elif text == "💳 Payment / ክፍያ":
         await message.reply_text(
-            "Choose an album from the catalog and press Buy Now. "
-            "Pay using the displayed account, then send your receipt "
-            "screenshot. Album access is granted only after admin verification.\n\n"
-            "አልበም ይምረጡና አሁን ይግዙ የሚለውን ይጫኑ። "
-            "ከከፈሉ በኋላ የክፍያ ማረጋገጫዎን ይላኩ። "
-            "አልበሙን ማግኘት የሚችሉት አስተዳዳሪው "
-            "ክፍያውን ካረጋገጠ በኋላ ብቻ ነው።"
+            "Press Buy Now under the album you want to purchase. "
+            "Choose a payment method, pay using the displayed account, "
+            "and send your payment screenshot. Album access is granted "
+            "after admin verification.\n\n"
+            "መግዛት የሚፈልጉት አልበም ስር ያለውን "
+            "አሁን ይግዙ የሚለውን ይጫኑ። "
+            "የክፍያ ዘዴ መርጠው ከከፈሉ በኋላ "
+            "የክፍያ ማረጋገጫዎን ይላኩ። "
+            "አልበሙን የሚያገኙት አስተዳዳሪው "
+            "ክፍያውን ካረጋገጠ በኋላ ነው።"
         )
 
     # BROWSE ALBUMS
