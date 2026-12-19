@@ -193,7 +193,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     welcome = (
         "Welcome to Abanezer Altamo Gospel Store! 🎧\n"
-        "እንኳን ወደ የዘማሪ አበንኤዘር አልጣሞ "
+        "እንኳን ወደ የዘማሪ አበንኤዘር አልታሞ "
         "የመዝሙር መደብር በደህና መጡ!"
     )
 
